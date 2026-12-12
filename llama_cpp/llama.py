@@ -244,8 +244,15 @@ class Llama:
             )  # keep a reference to the array so it is not gc'd
             self.model_params.tensor_split = self._c_tensor_split
         self.model_params.vocab_only = vocab_only
-        self.model_params.use_mmap = use_mmap if lora_path is None else False
-        self.model_params.use_mlock = use_mlock
+        use_mmap = use_mmap and lora_path is None
+        if use_mmap and use_mlock:
+            self.model_params.load_mode = llama_cpp.LLAMA_LOAD_MODE_MMAP_MLOCK
+        elif use_mlock:
+            self.model_params.load_mode = llama_cpp.LLAMA_LOAD_MODE_MLOCK
+        elif use_mmap:
+            self.model_params.load_mode = llama_cpp.LLAMA_LOAD_MODE_MMAP
+        else:
+            self.model_params.load_mode = llama_cpp.LLAMA_LOAD_MODE_NONE
 
         # kv_overrides is the original python dict
         self.kv_overrides = kv_overrides
@@ -473,9 +480,10 @@ class Llama:
         self.n_tokens = 0
         # Restored or truncated state must decode before sampling.
         self._requires_eval = True
-        self.input_ids: npt.NDArray[np.intc] = np.ndarray((n_ctx,), dtype=np.intc)
+        self.input_ids: npt.NDArray[np.intc] = np.ndarray((self._n_ctx,), dtype=np.intc)
         self.scores: npt.NDArray[np.single] = np.ndarray(
-            (n_ctx if logits_all == True else n_batch, self._n_vocab), dtype=np.single
+            (self._n_ctx if logits_all == True else n_batch, self._n_vocab),
+            dtype=np.single,
         )
 
         self._mirostat_mu = ctypes.c_float(
@@ -737,7 +745,7 @@ class Llama:
             sampler.add_custom(apply_func)
 
         sampler.add_penalties(
-            # n_vocab=self._n_vocab,
+            n_vocab=self._n_vocab,
             # special_eos_id=self._token_eos,
             # linefeed_id=self._token_nl,
             penalty_last_n=self.last_n_tokens_size,
@@ -2142,8 +2150,16 @@ class Llama:
             main_gpu=self.model_params.main_gpu,
             tensor_split=self.tensor_split,
             vocab_only=self.model_params.vocab_only,
-            use_mmap=self.model_params.use_mmap,
-            use_mlock=self.model_params.use_mlock,
+            use_mmap=self.model_params.load_mode
+            in (
+                llama_cpp.LLAMA_LOAD_MODE_MMAP,
+                llama_cpp.LLAMA_LOAD_MODE_MMAP_MLOCK,
+            ),
+            use_mlock=self.model_params.load_mode
+            in (
+                llama_cpp.LLAMA_LOAD_MODE_MLOCK,
+                llama_cpp.LLAMA_LOAD_MODE_MMAP_MLOCK,
+            ),
             kv_overrides=self.kv_overrides,
             # Context Params
             seed=self._seed,
@@ -2326,6 +2342,7 @@ class Llama:
         """Create a Llama model from a pretrained model name or path.
         This method requires the huggingface-hub package.
         You can install it with `pip install huggingface-hub`.
+        With HF_HUB_OFFLINE=1, filenames are matched against cached files or a populated local_dir.
 
         Args:
             repo_id: The model repo id.
@@ -2338,7 +2355,12 @@ class Llama:
         Returns:
             A Llama model."""
         try:
-            from huggingface_hub import hf_hub_download, HfFileSystem
+            from huggingface_hub import (
+                hf_hub_download,
+                HfFileSystem,
+                snapshot_download,
+                constants,
+            )
             from huggingface_hub.utils import validate_repo_id
         except ImportError:
             raise ImportError(
@@ -2348,12 +2370,32 @@ class Llama:
 
         validate_repo_id(repo_id)
 
-        hffs = HfFileSystem()
-
-        files = [
-            file["name"] if isinstance(file, dict) else file
-            for file in hffs.ls(repo_id, recursive=True)
-        ]
+        if constants.HF_HUB_OFFLINE:
+            if (
+                local_dir is not None
+                and Path(local_dir).is_dir()
+                and any(Path(local_dir).iterdir())
+            ):
+                snapshot_path = Path(local_dir)
+            else:
+                snapshot_path = Path(
+                    snapshot_download(
+                        repo_id=repo_id,
+                        cache_dir=cache_dir,
+                        local_files_only=True,
+                    )
+                )
+            files = [
+                f"{repo_id}/{file.relative_to(snapshot_path).as_posix()}"
+                for file in snapshot_path.rglob("*")
+                if file.is_file()
+            ]
+        else:
+            hffs = HfFileSystem()
+            files = [
+                file["name"] if isinstance(file, dict) else file
+                for file in hffs.ls(repo_id, recursive=True)
+            ]
 
         # split each file into repo_id, subfolder, filename
         file_list: List[str] = []

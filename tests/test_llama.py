@@ -103,8 +103,14 @@ def test_real_model(llama_cpp_model_path):
     assert os.path.exists(llama_cpp_model_path)
 
     params = llama_cpp.llama_model_default_params()
-    params.use_mmap = llama_cpp.llama_supports_mmap()
-    params.use_mlock = llama_cpp.llama_supports_mlock()
+    if llama_cpp.llama_supports_mmap() and llama_cpp.llama_supports_mlock():
+        params.load_mode = llama_cpp.LLAMA_LOAD_MODE_MMAP_MLOCK
+    elif llama_cpp.llama_supports_mlock():
+        params.load_mode = llama_cpp.LLAMA_LOAD_MODE_MLOCK
+    elif llama_cpp.llama_supports_mmap():
+        params.load_mode = llama_cpp.LLAMA_LOAD_MODE_MMAP
+    else:
+        params.load_mode = llama_cpp.LLAMA_LOAD_MODE_NONE
     params.check_tensors = False
 
     model = internals.LlamaModel(path_model=llama_cpp_model_path, params=params)
@@ -154,6 +160,9 @@ def test_real_model(llama_cpp_model_path):
     # Low-level sampling output varies across CPU and Metal backends.
     assert len(output) == 4
     assert output_text
+
+    model.close()
+    assert context.ctx is None
 
 
 def test_real_llama(llama_cpp_model_path):
@@ -636,7 +645,7 @@ def test_real_llama_embeddings(llama_cpp_embedding_model_path):
         n_threads=multiprocessing.cpu_count(),
         n_threads_batch=multiprocessing.cpu_count(),
         logits_all=False,
-        flash_attn=True,
+        flash_attn=False,
         embedding=True,
     )
     embedding = model.embed("Hello World")
